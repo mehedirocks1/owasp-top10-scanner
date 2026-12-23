@@ -43,11 +43,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import (parse_qs, parse_qsl, quote, urldefrag, urlencode,
                           urljoin, urlparse)
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 # Secret-code gate: ONLY a salted PBKDF2 hash is stored, never the code.
-_GATE_SALT = bytes.fromhex("dad97d92ef0a26f5bdef59d28a9d09d3")
+_GATE_SALT = bytes.fromhex("a3467546d69ef07b8e75d907d434e056")
 _GATE_HASH = bytes.fromhex(
-    "9b40d08ab7e2d2809707f553ca96308d28a293c1a28fd2d6ef5f9d3acdea240b")
+    "f14efb6affe5f21d5265fbb83982f5cd523a79012d72bf0d21e3786bc8def488")
 
 
 def verify_secret_code(code):

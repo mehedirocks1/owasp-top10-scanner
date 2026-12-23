@@ -121,6 +121,10 @@ python3 python/owasp_scanner.py https://example.com --authorized --code <secret>
 
 ## Changelog
 
+- **Python 3.0.1** — secret code rotated (new salted PBKDF2 hash only;
+  the previous code no longer opens the scanner). Update with `git pull`,
+  then restart `--serve`.
+
 - **Python 3.0.0** — ZAP-like spider (20 pages) + active scan (XSS/SQLi-error/
   SSTI/traversal on discovered parameters, TRACE, Host-header), full
   found-links/forms/scripts/images/parameters inventory in every report,
