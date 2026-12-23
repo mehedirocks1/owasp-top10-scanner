@@ -1,13 +1,20 @@
 # OWASP Top 10 Scanner — one-click website security report
 
-**Live:** https://tools.infrizo.com/owasp-scanner/
 **By:** Mehedi Hasan (MehediRocks) · Infrizo IT Solutions · info@infrizo.com
 
-A free, one-click, browser-based scanner that maps safe black-box checks to the
+A one-click scanner that maps safe black-box checks to the
 **OWASP Top 10 (2021)** and returns a score out of 100, a grade (A–F), a
 per-category verdict for all ten categories, and a fix list ordered by severity.
-Plain PHP — no framework, no database, no build step. Drop it on any PHP host
-with cURL enabled.
+
+Two editions, same checks and scoring — use whichever fits your stack:
+
+- **Python** (`python/owasp_scanner.py`) — CLI + browser UI, Python 3.9+
+  standard library only, nothing to `pip install`.
+- **PHP** (`owasp-scanner/` + `api/owasp.php`) — browser UI for any PHP 7.4+
+  host with cURL. No framework, no database, no build step.
+
+> Run it yourself for sites you own or have permission to test. It is
+> deliberately **not** offered as a public hosted scanner.
 
 ## What it checks
 
@@ -43,7 +50,37 @@ with cURL enabled.
   connection is pinned to a validated public IP.
 - Rate limited (12 scans / 10 minutes / IP).
 
-## Run it yourself
+## How to use — Python (recommended)
+
+Requirements: Python 3.9+. No dependencies.
+
+**One-click browser UI:**
+
+```bash
+git clone https://github.com/mehedirocks1/owasp-top10-scanner.git
+cd owasp-top10-scanner
+python3 python/owasp_scanner.py --serve --port 8080
+# open http://localhost:8080/  →  enter URL, tick the authorization box, Scan
+```
+
+**Command line:**
+
+```bash
+python3 python/owasp_scanner.py https://example.com --authorized
+python3 python/owasp_scanner.py https://example.com --authorized \
+    --json report.json --html report.html
+```
+
+`--authorized` is required: it confirms you own the site or have permission
+to scan it. The HTML report is print/PDF-ready (browser → Print → Save as PDF).
+
+**Python API:** with `--serve` running,
+`POST /api/scan` with JSON `{"url": "https://example.com", "authorized": true}`
+→ JSON report (score, grade, categories, findings with evidence + fix, meta).
+
+**Tests:** `python3 -m unittest discover -s tests -v`
+
+## How to use — PHP
 
 Requirements: PHP 7.4+ with cURL.
 
@@ -52,8 +89,8 @@ php -S localhost:8080 -t .
 # open http://localhost:8080/owasp-scanner/
 ```
 
-Deploy: upload `owasp-scanner/`, `api/`, `assets/` and `index.php` to your
-web root (that is exactly how tools.infrizo.com runs it).
+Deploy on your own host: upload `owasp-scanner/`, `api/`, `assets/` and
+`index.php` to your web root.
 
 API: `POST /api/owasp.php` with JSON
 `{"url": "https://example.com", "authorized": true}` → JSON report
@@ -65,5 +102,5 @@ MIT — see [LICENSE](LICENSE).
 
 ---
 
-Built by **Mehedi Hasan**, Network & Cybersecurity Professional, Dhaka.
-More tools: https://tools.infrizo.com · https://infrizo.com
+Built by **Mehedi Hasan** (MehediRocks), Network & Cybersecurity Professional, Dhaka.
+More: https://github.com/mehedirocks1 · https://infrizo.com
