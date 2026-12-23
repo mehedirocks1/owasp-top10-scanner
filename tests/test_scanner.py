@@ -1,8 +1,14 @@
 """Unit tests (no network): SSRF guard + honest scoring.
 Run: python3 -m unittest discover -s tests -v
 """
+import gzip
+import http.client
+import json
 import os
+import random
 import sys
+import threading
+import urllib.parse
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
@@ -52,3 +58,64 @@ class TestScoring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTruncatedGzip(unittest.TestCase):
+    """Regression: ERR_EMPTY_RESPONSE scanning jonobarta.com (2026-12-23).
+
+    Probe reads are capped at 1 KB; a gzipped error page arrives truncated
+    and gzip.decompress() raised EOFError, killing the handler thread.
+    """
+    def test_truncated_gzip_decodes_prefix(self):
+        random.seed(7)
+        page = "".join("<p>jonobarta news %d</p>" % random.randrange(10**6)
+                       for _ in range(4000))
+        raw = gzip.compress(page.encode())[:1025]  # capped probe read
+        out = s._decode_body(raw, "gzip", 1024)
+        self.assertIn("jonobarta news", out)
+
+    def test_corrupt_gzip_never_raises(self):
+        self.assertIsInstance(s._decode_body(b"\x1f\x8bgarbage", "gzip", 1024), str)
+        self.assertEqual(s._decode_body(b"", "gzip", 1024), "")
+
+
+class TestHandlerNeverEmpty(unittest.TestCase):
+    def _serve(self):
+        srv = s.ThreadingHTTPServer(("127.0.0.1", 0), s.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def test_scan_crash_returns_500_not_empty(self):
+        orig = s.scan
+        s.scan = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+        srv, port = self._serve()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/scan",
+                         urllib.parse.urlencode(
+                             {"url": "https://jonobarta.com", "authorized": "1"}),
+                         {"Content-Type": "application/x-www-form-urlencoded"})
+            resp = conn.getresponse()
+            body = resp.read().decode()
+            self.assertEqual(resp.status, 500)
+            self.assertIn("Scan failed", body)
+        finally:
+            s.scan = orig
+            srv.shutdown()
+
+    def test_form_and_api_error_return_bodies(self):
+        srv, port = self._serve()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("OWASP", resp.read().decode())
+            conn.request("POST", "/api/scan",
+                         json.dumps({"url": "https://127.0.0.1", "authorized": True}),
+                         {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertIn(resp.status, (400, 422))
+            self.assertIn("error", json.loads(resp.read()))
+        finally:
+            srv.shutdown()

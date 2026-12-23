@@ -96,6 +96,15 @@ API: `POST /api/owasp.php` with JSON
 `{"url": "https://example.com", "authorized": true}` → JSON report
 (score, grade, categories, findings with evidence + fix, meta).
 
+## Changelog
+
+- **Python 1.0.1** — fix `ERR_EMPTY_RESPONSE` when scanning sites behind
+  Cloudflare (e.g. jonobarta.com): capped probe reads truncated gzipped
+  error pages and the decoder raised `EOFError`, killing the handler.
+  Bodies now decode as a stream, and any unexpected scan error returns a
+  readable HTTP 500 page instead of an empty response. Update with
+  `git pull`, then restart `--serve`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -19,7 +19,6 @@ Python 3.9+ standard library only — nothing to pip install.
 By Mehedi Hasan (MehediRocks), Infrizo IT Solutions. MIT license.
 """
 import argparse
-import gzip
 import html as html_mod
 import http.client
 import ipaddress
@@ -29,12 +28,14 @@ import socket
 import ssl
 import sys
 import time
+import traceback
+import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 USER_AGENT = "OWASP-Top10-Scanner-Python/%s (+https://github.com/mehedirocks1/owasp-top10-scanner)" % VERSION
 
 OWASP_NAMES = {
@@ -102,6 +103,29 @@ def validate_url(url):
 
 
 # ---------------------------------------------------------------- fetching
+def _decode_body(raw, content_encoding, max_bytes):
+    """Decode a possibly truncated gzip/deflate body without ever raising.
+
+    Probe reads are capped (e.g. 1 KB for /.env), so a gzipped error page
+    arrives truncated. gzip.decompress() raises EOFError on that, which used
+    to kill the request handler thread and the browser saw ERR_EMPTY_RESPONSE.
+    A streaming decompressobj returns whatever prefix decoded cleanly.
+    """
+    if not raw:
+        return ""
+    enc = (content_encoding or "").lower()
+    if "gzip" in enc or "deflate" in enc:
+        for wbits in (31, 47, -15):  # gzip, auto zlib/gzip, raw deflate
+            try:
+                out = zlib.decompressobj(wbits).decompress(raw, max_bytes)
+                if out:
+                    return out.decode("utf-8", "ignore")
+            except (zlib.error, EOFError, OSError):
+                continue
+        return raw.decode("utf-8", "ignore")
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
 def _fetch_once(url, max_bytes, timeout, verify_tls=True):
     """One request, pinned to a validated public IP. No redirect following."""
     v = validate_url(url)
@@ -123,7 +147,7 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        sock.connect((pin, port))
+        sock.connect((pin, port, 0, 0) if family == socket.AF_INET6 else (pin, port))
         if p.scheme.lower() == "https":
             if verify_tls:
                 ctx = ssl.create_default_context()
@@ -137,7 +161,7 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.sock = sock
         host_header = host if port in (80, 443) else "%s:%d" % (host, port)
-        conn.request("GET", path, headers={
+        conn.request("GET", quote(path, safe="/:?&=#%+@!$&'()*+,;~._-"), headers={
             "Host": host_header,
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -145,22 +169,21 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
             "Connection": "close",
         })
         resp = conn.getresponse()
-        raw = resp.read(max_bytes + 1)[:max_bytes]
+        try:
+            raw = resp.read(max_bytes + 1)[:max_bytes]
+        except http.client.IncompleteRead as e:
+            raw = (e.partial or b"")[:max_bytes]
         headers, cookies = {}, []
         for k, val in resp.getheaders():
             if k.lower() == "set-cookie":
                 cookies.append(val)
             else:
                 headers[k.lower()] = val
-        if headers.get("content-encoding", "").lower() == "gzip" and raw:
-            try:
-                raw = gzip.decompress(raw)
-            except OSError:
-                pass
+        body = _decode_body(raw, headers.get("content-encoding", ""), max_bytes)
         conn.close()
         return {"ok": True, "error": None, "status": resp.status,
                 "headers": headers, "cookies": cookies,
-                "body": raw.decode("utf-8", "ignore"),
+                "body": body,
                 "final_url": url, "chain": [], "ms": round((time.time() - t0) * 1000),
                 "tls_error": None, "cert_expires": cert_expires}
     except ssl.SSLError as e:
@@ -169,7 +192,7 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
                 "ms": round((time.time() - t0) * 1000),
                 "tls_error": str(e) or "TLS verification failed",
                 "cert_expires": cert_expires}
-    except (OSError, http.client.HTTPException) as e:
+    except Exception as e:  # never let a probe crash the scan / handler
         return {"ok": False, "error": str(e) or "Request failed", "status": 0,
                 "headers": {}, "cookies": [], "body": "", "final_url": url,
                 "chain": [], "ms": round((time.time() - t0) * 1000),
@@ -628,20 +651,40 @@ payloads. By Mehedi Hasan (MehediRocks).</small></p></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="text/html; charset=utf-8"):
-        data = body.encode() if isinstance(body, str) else body
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        data = body.encode("utf-8", "replace") if isinstance(body, str) else body
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _fail(self, exc):
+        # A scan bug must return a readable 500, never ERR_EMPTY_RESPONSE.
+        traceback.print_exc()
+        msg = "Scan failed unexpectedly (%s: %s). Please retry; if it repeats, "
+        msg = msg % (type(exc).__name__, exc) + "report it with the target URL."
+        if self.path == "/api/scan":
+            return self._send(500, json.dumps({"error": msg}), "application/json")
+        return self._send(500, "<h1>Scan failed</h1><p>%s</p><p><a href='/'>Back</a></p>"
+                          % html_mod.escape(msg))
 
     def do_GET(self):
-        self._send(200, FORM_PAGE) if self.path == "/" else self._send(404, "Not found")
+        try:
+            self._send(200, FORM_PAGE) if self.path == "/" else self._send(404, "Not found")
+        except Exception as e:
+            self._fail(e)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(min(length, 65536)).decode("utf-8", "ignore")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(max(0, min(length, 65536))).decode("utf-8", "ignore")
         if rate_limited(self.client_address[0]):
             return self._send(429, json.dumps({"error": "Rate limit reached. "
                               "Please wait a few minutes."}), "application/json")
@@ -664,6 +707,8 @@ class Handler(BaseHTTPRequestHandler):
                               % html_mod.escape(str(e)))
         except ValueError:
             return self._send(400, json.dumps({"error": "Invalid JSON."}), "application/json")
+        except Exception as e:
+            return self._fail(e)
 
     def log_message(self, *args):
         pass
@@ -697,6 +742,11 @@ def main(argv=None):
         result = scan(args.url, args.authorized)
     except ScanError as e:
         print("Error: %s" % e, file=sys.stderr)
+        return 1
+    except Exception as e:
+        traceback.print_exc()
+        print("Error: scan failed unexpectedly (%s: %s)" % (type(e).__name__, e),
+              file=sys.stderr)
         return 1
     print_report(result)
     if args.json:
