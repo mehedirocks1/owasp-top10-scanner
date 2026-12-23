@@ -119,3 +119,12 @@ class TestHandlerNeverEmpty(unittest.TestCase):
             self.assertIn("error", json.loads(resp.read()))
         finally:
             srv.shutdown()
+
+class TestProgressJobs(unittest.TestCase):
+    def test_progress_emitted(self):
+        events=[]
+        try: s.scan("https://127.0.0.1",True,progress=events.append)
+        except s.ScanError: pass
+        self.assertTrue(events and events[0]["percent"]==2)
+    def test_ui_has_live_progress(self):
+        self.assertIn("/api/jobs",s.FORM_PAGE); self.assertIn("Start live scan",s.FORM_PAGE)

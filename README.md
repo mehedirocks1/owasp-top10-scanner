@@ -98,6 +98,9 @@ API: `POST /api/owasp.php` with JSON
 
 ## Changelog
 
+- **Python 2.0.0** — real-time scan progress (live % bar, stage log via `/api/jobs`), beautiful dark UI, stronger checks: backup/debug exposure sweep (parallel), CORS, COOP/CORP, CSRF form signal, tabnabbing, robots/sitemap, tech fingerprint. ~40 checks.
+
+
 - **Python 1.0.1** — fix `ERR_EMPTY_RESPONSE` when scanning sites behind
   Cloudflare (e.g. jonobarta.com): capped probe reads truncated gzipped
   error pages and the decoder raised `EOFError`, killing the handler.

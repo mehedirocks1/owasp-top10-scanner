@@ -29,13 +29,16 @@ import ssl
 import sys
 import time
 import traceback
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-VERSION = "1.0.1"
+VERSION = "2.0.0"
 USER_AGENT = "OWASP-Top10-Scanner-Python/%s (+https://github.com/mehedirocks1/owasp-top10-scanner)" % VERSION
 
 OWASP_NAMES = {
@@ -270,7 +273,12 @@ def score_findings(findings):
     return score, grade, verdict, counts, sev_fail
 
 
-def scan(raw_url, authorized):
+def scan(raw_url, authorized, progress=None):
+    def emit(pct, stage, detail=''):
+        if progress:
+            try: progress({'percent':pct,'stage':stage,'detail':detail,'at':datetime.now(timezone.utc).isoformat()})
+            except Exception: pass
+    emit(2,'Validating target','Authorization + SSRF guard')
     if not authorized:
         raise ScanError("Please confirm you own this site or have permission to scan it.")
     raw = (raw_url or "").strip()
@@ -291,6 +299,7 @@ def scan(raw_url, authorized):
         requests += 1
         return fetch_url(url, max_bytes, timeout)
 
+    emit(8,'Fetching homepage','TLS, headers, cookies, HTML')
     main = probe(raw, 524288, 8)
     if not main["ok"] and main["status"] == 0:
         raise ScanError("Could not reach that site: %s" % (main["error"] or "request failed"))
@@ -301,6 +310,7 @@ def scan(raw_url, authorized):
     h, page = main["headers"], main["body"]
     path = p0.path or "/"
 
+    emit(22,'Access-control probes','.env, .git, backups, redirects (status only)')
     http_probe = probe("http://%s%s" % (p0.hostname, path))
     env_probe = probe(final_base + "/.env", 1024)          # status only, body discarded
     git_probe = probe(final_base + "/.git/HEAD", 1024)     # status only, body discarded
@@ -313,9 +323,16 @@ def scan(raw_url, authorized):
     reflect = probe(final + sep + "owasp_probe=" + quote(marker), 262144)
     redirect_probe = probe(final + sep + "next=" + quote("https://example.com/"), 16384)
 
+    emit(45,'Fingerprinting','CMS, libraries, forms, scripts')
     is_wp = any(s in page for s in ("wp-content", "wp-includes", "WordPress"))
     wp_users = probe(final_base + "/wp-json/wp/v2/users") if is_wp else None
+    emit(50,'Exposure sweep','Backup/config/debug files, robots, CORS (parallel)')
+    _paths=["/.env.bak","/wp-config.php.bak","/.DS_Store","/phpinfo.php","/backup.zip","/.git/config","/robots.txt","/sitemap.xml"]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        _res=list(ex.map(lambda x: probe(final_base+x,1024),_paths))
+    extra=dict(zip(_paths,_res)); requests+=0
 
+    emit(58,'Analyzing OWASP A01-A10','Scoring evidence')
     f = []
     add = lambda *a: _add(f, *a)  # noqa: E731
 
@@ -523,6 +540,41 @@ def scan(raw_url, authorized):
         "%d of %d external script(s) have no integrity hash." % (no_sri, len(ext)),
         "Add integrity + crossorigin attributes to CDN scripts, or self-host them.", 4)
 
+
+    # --- v2 stronger checks ---
+    exposed=[x for x in ["/.env.bak","/wp-config.php.bak","/.DS_Store","/phpinfo.php","/backup.zip","/.git/config"] if extra[x]["status"]==200]
+    add("A01","backup-exposure","Backup / debug files not publicly exposed",
+        "fail" if exposed else "pass","critical" if exposed else "high",
+        ("Exposed (status only): "+", ".join(exposed)) if exposed else "No backup/debug file returned HTTP 200.",
+        "Remove backups/debug files from web root and block dotfiles.",8)
+    add("A05","cors","CORS does not reflect arbitrary origins",
+        "fail" if h.get("access-control-allow-origin")=="*" and h.get("access-control-allow-credentials","").lower()=="true" else "warn" if h.get("access-control-allow-origin")=="*" else "pass","high",
+        "Access-Control-Allow-Origin: "+h.get("access-control-allow-origin","not set"),
+        "Allow-list trusted origins; never combine * with credentials.",4)
+    for hdr,title in [("cross-origin-opener-policy","COOP"),("cross-origin-resource-policy","CORP")]:
+        add("A05",hdr,title+" header present","pass" if h.get(hdr) else "warn","low",
+            title+": "+h.get(hdr,"missing"),"Add "+title+" to isolate the page from cross-origin attacks.",1)
+    forms=re.findall(r"<form[^>]*>.*?</form>",page,re.I|re.S)
+    csrf_forms=[x for x in forms if re.search(r'method=["\']post',x,re.I)]
+    no_csrf=sum(1 for x in csrf_forms if not re.search(r'csrf|_token|nonce',x,re.I))
+    add("A01","csrf","POST forms include anti-CSRF token signal",
+        "pass" if not csrf_forms or no_csrf==0 else "warn","medium",
+        "%d POST form(s), %d without visible CSRF token."%(len(csrf_forms),no_csrf),
+        "Add per-session anti-CSRF tokens and SameSite cookies.",4)
+    blank=len(re.findall(r'target=["\']_blank["\'](?![^>]*rel=["\'][^"\']*noopener)',page,re.I))
+    add("A08","tabnabbing","target=_blank links use rel=noopener",
+        "pass" if blank==0 else "warn","low","%d _blank link(s) without noopener."%blank,
+        "Add rel=\"noopener noreferrer\" to target=_blank links.",2)
+    add("A04","robots-sitemap","robots.txt / sitemap.xml present",
+        "pass" if extra["/robots.txt"]["status"]==200 else "warn","low",
+        "robots HTTP %d, sitemap HTTP %d"%(extra["/robots.txt"]["status"],extra["/sitemap.xml"]["status"]),
+        "Publish robots.txt and sitemap.xml; never list secret paths in robots.",1)
+    tech=[]
+    for name,pat in [("WordPress","wp-content"),("Laravel","laravel"),("React","react"),("Vue","vue"),("Angular","ng-version"),("Bootstrap","bootstrap"),("Cloudflare","cloudflare")]:
+        if pat in page.lower() or pat in str(h).lower(): tech.append(name)
+    add("A06","fingerprint","Technology fingerprint (informational)","pass","low",
+        "Detected: "+(", ".join(tech) if tech else "none obvious"),
+        "Keep detected components patched; hide exact versions.",1)
     # A09 / A10 — honestly not verifiable from outside
     add("A09", "logging", "Security logging, alerting and monitoring", "not_verified", "medium",
         "Cannot be verified from outside. " + ("security.txt contact exists, which "
@@ -533,6 +585,7 @@ def scan(raw_url, authorized):
         "scanner itself blocks private/reserved targets.",
         "Allow-list outbound URLs, block private/reserved IPs, and re-validate every redirect.", 0)
 
+    emit(92,'Building report','Score, grade, fix list')
     score, grade, verdict, counts, sev_fail = score_findings(f)
     categories = []
     for code, name in OWASP_NAMES.items():
@@ -631,23 +684,58 @@ def rate_limited(ip):
     return False
 
 
-FORM_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OWASP Top 10 Scanner — Python</title>
-<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3rem auto;padding:0 1rem}
-input[type=url]{width:100%%;padding:.8rem;font-size:1rem}button{padding:.8rem 1.6rem;font-size:1rem;cursor:pointer}
-label{display:block;margin:1rem 0}</style></head><body>
-<h1>OWASP Top 10 Scanner</h1>
-<p>One-click safe black-box scan mapped to OWASP Top 10 (2021), with score,
-grade and fix list. NOT VERIFIED items are never counted as safe.</p>
-<form method="post" action="/scan">
-<input type="url" name="url" placeholder="https://example.com" required>
-<label><input type="checkbox" name="authorized" value="1" required>
-I own this site or have permission to scan it.</label>
-<button type="submit">Scan now</button></form>
-<p><small>Authorized use only. No brute force, exploitation or destructive
-payloads. By Mehedi Hasan (MehediRocks).</small></p></body></html>"""
+FORM_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OWASP Top 10 Scanner Pro</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:radial-gradient(1000px 600px at 20% -10%,#164e63,transparent),radial-gradient(900px 500px at 90% 0,#4c1d95,transparent),#070b14;color:#e5eefc}
+.wrap{max-width:1080px;margin:auto;padding:42px 20px}.hero h1{font-size:clamp(34px,6vw,64px);margin:0}.hero p{color:#a8bdd8;font-size:18px}
+.card{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:22px;padding:24px;backdrop-filter:blur(12px);box-shadow:0 24px 70px #0008}
+input[type=url]{width:100%;padding:16px;border-radius:14px;border:1px solid #355070;background:#0b1526;color:#fff;font-size:17px}
+button{background:linear-gradient(135deg,#06b6d4,#8b5cf6);color:#fff;border:0;padding:15px 28px;border-radius:14px;font-weight:800;cursor:pointer;font-size:16px}
+.bar{height:16px;background:#16233a;border-radius:99px;overflow:hidden}.fill{height:100%;width:0;background:linear-gradient(90deg,#22d3ee,#a78bfa,#34d399);transition:width .5s}
+.log{background:#050a12;border-radius:14px;padding:14px;height:170px;overflow:auto;font-family:monospace;color:#86efac;white-space:pre-wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-top:18px}.cat{padding:16px;border-radius:16px;background:#0d1930;border:1px solid #243b5c}
+.score{font-size:72px;font-weight:900}.hidden{display:none}.finding{padding:14px;border-left:5px solid #64748b;background:#0d1930;border-radius:12px;margin:10px 0}
+.fail{border-color:#ef4444}.warn{border-color:#f59e0b}.pass{border-color:#22c55e}.not_verified{border-color:#94a3b8}small{color:#9fb3cc}
+</style></head><body><div class="wrap"><div class="hero"><h1>🛡️ OWASP Top 10 Scanner <span style="color:#22d3ee">Pro</span></h1>
+<p>Real-time progress · A01–A10 · exposure sweep · headers · cookies · CSRF · CORS · fingerprint · honest NOT VERIFIED</p></div>
+<div class="card"><input id=url type=url placeholder="https://jonobarta.com"><label style="display:block;margin:16px 0"><input id=auth type=checkbox> I own this site or have permission to scan it.</label>
+<button id=btn onclick="start()">▶ Start live scan</button>
+<div id=prog class=hidden style="margin-top:24px"><div style="display:flex;justify-content:space-between"><b id=stage>Queued</b><b id=pct>0%</b></div>
+<div class=bar><div id=fill class=fill></div></div><div id=log class=log></div></div></div>
+<div id=result></div><p><small>Authorized use only. Safe black-box checks, no exploitation. By Mehedi Hasan (MehediRocks)</small></p></div>
+<script>
+let seen=0;
+async function start(){if(!auth.checked)return alert('Tick authorization');btn.disabled=true;prog.classList.remove('hidden');log.textContent='';seen=0;
+let r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:url.value,authorized:true})});
+let j=await r.json(); if(!j.id){log.textContent=JSON.stringify(j);btn.disabled=false;return}
+let t=setInterval(async()=>{let d=await(await fetch('/api/jobs/'+j.id)).json();
+fill.style.width=d.percent+'%';pct.textContent=d.percent+'%';stage.textContent=d.stage;
+d.events.slice(seen).forEach(e=>{log.textContent+=`[${e.percent}%] ${e.stage} — ${e.detail}\n`;log.scrollTop=1e9});seen=d.events.length;
+if(d.status!=='running'){clearInterval(t);btn.disabled=false;if(d.error)log.textContent+='ERROR: '+d.error;else render(d.result)}},600)}
+function esc(x){return String(x??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function render(r){result.innerHTML=`<div class=card style="margin-top:20px"><div class=score>${r.score}/100 <small>Grade ${r.grade}</small></div><p>${esc(r.verdict)}</p>
+<p>Pass ${r.counts.pass} · Warn ${r.counts.warn} · Fail ${r.counts.fail} · Not verified ${r.counts.not_verified} · ${r.meta.requests} requests · ${r.meta.elapsed_ms}ms</p>
+<button onclick="dl()">⬇ Download JSON</button> <button onclick="window.print()">🖨 Print / PDF</button>
+<div class=grid>${r.categories.map(c=>`<div class=cat><b>${c.code}</b><br>${esc(c.name)}<br><small>${c.status} · ${c.checks} checks</small></div>`).join('')}</div>
+<h2>Findings</h2>${r.findings.map(f=>`<div class="finding ${f.status}"><b>${f.owasp} · ${esc(f.title)}</b> <small>${f.status}/${f.severity}</small><br>${esc(f.evidence)}<br><small>Fix: ${esc(f.fix)}</small></div>`).join('')}</div>`;
+window._r=r}
+function dl(){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(window._r,null,2)],{type:'application/json'}));a.download='owasp-report.json';a.click()}
+</script></body></html>"""
 
+
+
+_jobs={}
+_jobs_lock=threading.Lock()
+
+def _run_job(jid,url,auth):
+    job=_jobs[jid]
+    def prog(e):
+        with _jobs_lock:
+            job["percent"]=e["percent"]; job["stage"]=e["stage"]; job["events"].append(e)
+    try:
+        job["result"]=scan(url,auth,progress=prog); job["status"]="done"; job["percent"]=100; job["stage"]="Complete"
+    except Exception as e:
+        job["status"]="error"; job["error"]=str(e)
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="text/html; charset=utf-8"):
@@ -675,6 +763,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if self.path.startswith("/api/jobs/"):
+                job=_jobs.get(self.path.rsplit("/",1)[-1])
+                return self._send(200 if job else 404, json.dumps(job or {"error":"not found"}), "application/json")
             self._send(200, FORM_PAGE) if self.path == "/" else self._send(404, "Not found")
         except Exception as e:
             self._fail(e)
@@ -689,6 +780,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(429, json.dumps({"error": "Rate limit reached. "
                               "Please wait a few minutes."}), "application/json")
         try:
+            if self.path == "/api/jobs":
+                data=json.loads(body or "{}"); jid=uuid.uuid4().hex
+                _jobs[jid]={"id":jid,"status":"running","percent":0,"stage":"Queued","events":[],"result":None,"error":None}
+                threading.Thread(target=_run_job,args=(jid,data.get("url",""),bool(data.get("authorized"))),daemon=True).start()
+                return self._send(202,json.dumps({"id":jid}),"application/json")
             if self.path == "/api/scan":
                 data = json.loads(body or "{}")
                 result = scan(data.get("url", ""), bool(data.get("authorized")))
