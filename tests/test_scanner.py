@@ -88,13 +88,15 @@ class TestHandlerNeverEmpty(unittest.TestCase):
     def test_scan_crash_returns_500_not_empty(self):
         orig = s.scan
         s.scan = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+        s._sessions.add("abc123def456")
         srv, port = self._serve()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("POST", "/scan",
                          urllib.parse.urlencode(
                              {"url": "https://jonobarta.com", "authorized": "1"}),
-                         {"Content-Type": "application/x-www-form-urlencoded"})
+                         {"Content-Type": "application/x-www-form-urlencoded",
+                          "Cookie": "owasp_gate=abc123def456"})
             resp = conn.getresponse()
             body = resp.read().decode()
             self.assertEqual(resp.status, 500)
@@ -115,6 +117,13 @@ class TestHandlerNeverEmpty(unittest.TestCase):
                          json.dumps({"url": "https://127.0.0.1", "authorized": True}),
                          {"Content-Type": "application/json"})
             resp = conn.getresponse()
+            self.assertEqual(resp.status, 401)  # secret-code gate
+            s._sessions.add("abc456def789")
+            conn.request("POST", "/api/scan",
+                         json.dumps({"url": "https://127.0.0.1", "authorized": True}),
+                         {"Content-Type": "application/json",
+                          "Cookie": "owasp_gate=abc456def789"})
+            resp = conn.getresponse()
             self.assertIn(resp.status, (400, 422))
             self.assertIn("error", json.loads(resp.read()))
         finally:
@@ -128,3 +137,28 @@ class TestProgressJobs(unittest.TestCase):
         self.assertTrue(events and events[0]["percent"]==2)
     def test_ui_has_live_progress(self):
         self.assertIn("/api/jobs",s.FORM_PAGE); self.assertIn("Start live scan",s.FORM_PAGE)
+
+class TestGateAndInventory(unittest.TestCase):
+    def test_gate_hash_only(self):
+        self.assertFalse(s.verify_secret_code(""))
+        self.assertFalse(s.verify_secret_code("wrong-code"))
+        src = open(os.path.join(os.path.dirname(__file__), "..", "python",
+                                "owasp_scanner.py")).read()
+        self.assertIn("_GATE_HASH", src)
+    def test_extract_inventory(self):
+        page = ('<title>Hi</title><a href="/a?x=1">a</a>'
+                '<a href="https://other.example/b">b</a>'
+                '<script src="/app.js"></script><img src="/i.png">'
+                '<form method="post" action="/login">'
+                '<input name="user"><input type="password" name="pw"></form>')
+        inv = s.extract_inventory(page, "https://example.com/")
+        self.assertEqual(inv["links"]["https://example.com/a?x=1"], "internal")
+        self.assertEqual(inv["links"]["https://other.example/b"], "external")
+        self.assertEqual(inv["forms"][0]["method"], "POST")
+        self.assertTrue(inv["forms"][0]["has_password"])
+    def test_mutate_url(self):
+        self.assertIn("q=%7B%7B7%2A7%7D%7D",
+                      s._mutate_url("https://example.com/?q=hi&p=2", "q", "{{7*7}}"))
+    def test_ui_has_gate_and_inventory(self):
+        self.assertIn("Secret code required", s.FORM_PAGE)
+        self.assertIn("Found links inventory", s.FORM_PAGE)

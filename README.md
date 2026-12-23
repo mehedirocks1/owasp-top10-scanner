@@ -22,7 +22,7 @@ Two editions, same checks and scoring — use whichever fits your stack:
 |---|---|
 | A01 Broken Access Control | Public `.env` / `.git` exposure (status only), WordPress user enumeration, open redirect probe, directory listing |
 | A02 Cryptographic Failures | HTTPS, HTTP→HTTPS redirect, HSTS strength, TLS certificate validity/expiry, mixed content, cookie `Secure` |
-| A03 Injection | Benign reflected-XSS probe (unescaped reflection). SQL/command injection = **NOT VERIFIED** |
+| A03 Injection | **Active scan** on discovered parameters: reflected XSS, SQLi error signal, SSTI (`{{7*7}}` confirmed twice), path traversal |
 | A04 Insecure Design | `security.txt`, verbose error pages. Rate limiting = **NOT VERIFIED** |
 | A05 Security Misconfiguration | CSP (enforcing vs report-only), clickjacking, `nosniff`, Referrer-Policy, Permissions-Policy, version disclosure |
 | A06 Vulnerable Components | End-of-life jQuery detection, CMS generator version disclosure |
@@ -96,7 +96,35 @@ API: `POST /api/owasp.php` with JSON
 `{"url": "https://example.com", "authorized": true}` → JSON report
 (score, grade, categories, findings with evidence + fix, meta).
 
+## Spider, active scan & found-links inventory (Python 3.0)
+
+Like OWASP ZAP's spider + active scan, the Python edition now:
+
+1. **Spiders** up to 20 same-host pages (skips logout/delete/admin/checkout
+   and binary files), collecting **every found link** (internal with HTTP
+   status, external listed), broken links, forms (method/action/inputs/CSRF),
+   scripts, images and query parameters — all shown in the web UI, CLI,
+   HTML/PDF and JSON report as a **found-links inventory**.
+2. **Active-scans** discovered parameters (benign, non-destructive probes):
+   reflected XSS, SQL-injection error signal, SSTI, path traversal, plus
+   HTTP TRACE/OPTIONS and Host-header reflection checks.
+3. **Secret-code gate:** the scanner does not open without the owner's
+   secret code. Only a salted PBKDF2 hash is stored in the code — never the
+   plaintext. Web UI asks for the code first (HttpOnly session cookie);
+   CLI needs `--code <code>` or `OWASP_SCANNER_CODE`. Wrong codes are
+   slowed down; scan APIs return 401 until unlocked.
+
+```bash
+python3 python/owasp_scanner.py --serve --port 8080   # enter secret code in browser
+python3 python/owasp_scanner.py https://example.com --authorized --code <secret>
+```
+
 ## Changelog
+
+- **Python 3.0.0** — ZAP-like spider (20 pages) + active scan (XSS/SQLi-error/
+  SSTI/traversal on discovered parameters, TRACE, Host-header), full
+  found-links/forms/scripts/images/parameters inventory in every report,
+  secret-code gate (hash only) before the scanner opens.
 
 - **Python 2.0.0** — real-time scan progress (live % bar, stage log via `/api/jobs`), beautiful dark UI, stronger checks: backup/debug exposure sweep (parallel), CORS, COOP/CORP, CSRF form signal, tabnabbing, robots/sitemap, tech fingerprint. ~40 checks.
 

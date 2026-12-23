@@ -19,7 +19,11 @@ Python 3.9+ standard library only — nothing to pip install.
 By Mehedi Hasan (MehediRocks), Infrizo IT Solutions. MIT license.
 """
 import argparse
+import hashlib
+import hmac
 import html as html_mod
+import os
+import secrets
 import http.client
 import ipaddress
 import json
@@ -36,9 +40,22 @@ import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import (parse_qs, parse_qsl, quote, urldefrag, urlencode,
+                          urljoin, urlparse)
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
+# Secret-code gate: ONLY a salted PBKDF2 hash is stored, never the code.
+_GATE_SALT = bytes.fromhex("dad97d92ef0a26f5bdef59d28a9d09d3")
+_GATE_HASH = bytes.fromhex(
+    "9b40d08ab7e2d2809707f553ca96308d28a293c1a28fd2d6ef5f9d3acdea240b")
+
+
+def verify_secret_code(code):
+    if not code:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", str(code).strip().encode(),
+                                 _GATE_SALT, 200000)
+    return hmac.compare_digest(digest, _GATE_HASH)
 USER_AGENT = "OWASP-Top10-Scanner-Python/%s (+https://github.com/mehedirocks1/owasp-top10-scanner)" % VERSION
 
 OWASP_NAMES = {
@@ -129,7 +146,8 @@ def _decode_body(raw, content_encoding, max_bytes):
     return raw[:max_bytes].decode("utf-8", "ignore")
 
 
-def _fetch_once(url, max_bytes, timeout, verify_tls=True):
+def _fetch_once(url, max_bytes, timeout, verify_tls=True, method="GET",
+                extra_headers=None):
     """One request, pinned to a validated public IP. No redirect following."""
     v = validate_url(url)
     if not v:
@@ -164,13 +182,17 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.sock = sock
         host_header = host if port in (80, 443) else "%s:%d" % (host, port)
-        conn.request("GET", quote(path, safe="/:?&=#%+@!$&'()*+,;~._-"), headers={
+        req_headers = {
             "Host": host_header,
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
             "Accept-Encoding": "gzip",
             "Connection": "close",
-        })
+        }
+        if extra_headers:
+            req_headers.update(extra_headers)
+        conn.request(method, quote(path, safe="/:?&=#%+@!$&'()*+,;~._-"),
+                     headers=req_headers)
         resp = conn.getresponse()
         try:
             raw = resp.read(max_bytes + 1)[:max_bytes]
@@ -207,23 +229,25 @@ def _fetch_once(url, max_bytes, timeout, verify_tls=True):
             pass
 
 
-def fetch_url(url, max_bytes=524288, timeout=8):
+def fetch_url(url, max_bytes=524288, timeout=8, method="GET", extra_headers=None):
     """Fetch with manual redirects; every hop is re-validated (SSRF guard)."""
     chain = []
     for hop in range(6):
-        r = _fetch_once(url, max_bytes, timeout)
+        r = _fetch_once(url, max_bytes, timeout, method=method,
+                        extra_headers=extra_headers)
         tls_error = r["tls_error"]
         if tls_error and r["status"] == 0:
             # Retry unverified ONLY to inspect the public page; the TLS
             # failure itself is reported as a finding.
-            r2 = _fetch_once(url, max_bytes, timeout, verify_tls=False)
+            r2 = _fetch_once(url, max_bytes, timeout, verify_tls=False,
+                             method=method, extra_headers=extra_headers)
             if r2["status"]:
                 r = r2
                 r["tls_error"] = tls_error
         chain.append({"url": url, "status": r["status"]})
         r["chain"] = chain
         loc = r["headers"].get("location")
-        if r["status"] in (301, 302, 303, 307, 308) and loc and hop < 5:
+        if method == "GET" and r["status"] in (301, 302, 303, 307, 308) and loc and hop < 5:
             url = urljoin(url, loc)
             continue
         r["final_url"] = url
@@ -271,6 +295,182 @@ def score_findings(findings):
     else:
         verdict = "Weak baseline — several OWASP Top 10 controls are missing."
     return score, grade, verdict, counts, sev_fail
+
+
+# ------------------------------------------------- spider + active scan
+_SKIP_PATH = re.compile(r"(logout|signout|sign-out|delete|remove|destroy|"
+                        r"unsubscribe|wp-admin|/admin/|checkout|cart/add)", re.I)
+_BINARY_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico",
+               ".pdf", ".zip", ".gz", ".mp4", ".mp3", ".css", ".js",
+               ".woff", ".woff2", ".ttf", ".xml", ".json")
+_SQL_ERROR = re.compile(
+    r"(SQLSTATE|You have an error in your SQL syntax|mysql_fetch|"
+    r"ORA-\d{5}|PostgreSQL.*ERROR|pg_query|SQLite3::|Unclosed quotation|"
+    r"Microsoft OLE DB|ODBC SQL Server|PDOException)", re.I)
+
+
+def _clean_url(base, href):
+    if not href or href.startswith(("#", "javascript:", "mailto:", "tel:",
+                                    "data:", "blob:")):
+        return None
+    u = urldefrag(urljoin(base, html_mod.unescape(href.strip())))[0]
+    p = urlparse(u)
+    return u if p.scheme in ("http", "https") and p.hostname else None
+
+
+def extract_inventory(page, base_url):
+    """Everything visible on a page: links, forms, scripts, images, params."""
+    host = urlparse(base_url).hostname
+    links, scripts, images, forms = {}, set(), set(), []
+    for href in re.findall(r"<a[^>]+href=[\"']([^\"']+)", page, re.I):
+        u = _clean_url(base_url, href)
+        if u:
+            links[u] = "internal" if urlparse(u).hostname == host else "external"
+    for src in re.findall(r"<script[^>]+src=[\"']([^\"']+)", page, re.I):
+        u = _clean_url(base_url, src)
+        if u:
+            scripts.add(u)
+    for src in re.findall(r"<img[^>]+src=[\"']([^\"']+)", page, re.I):
+        u = _clean_url(base_url, src)
+        if u:
+            images.add(u)
+    for tag in re.findall(r"(<form[^>]*>.*?</form>)", page, re.I | re.S):
+        open_tag = re.match(r"<form[^>]*>", tag, re.I).group(0)
+        action = re.search(r"action=[\"']([^\"']*)", open_tag, re.I)
+        method = re.search(r"method=[\"'](\w+)", open_tag, re.I)
+        inputs = re.findall(r"<input[^>]+name=[\"']([^\"']+)", tag, re.I)
+        forms.append({
+            "action": _clean_url(base_url, action.group(1)) if action and action.group(1) else base_url,
+            "method": (method.group(1).upper() if method else "GET"),
+            "inputs": inputs[:20],
+            "has_password": bool(re.search(r"type=[\"']password", tag, re.I)),
+            "has_csrf": bool(re.search(r"csrf|_token|nonce", tag, re.I)),
+            "found_on": base_url,
+        })
+    title = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+    return {"links": links, "scripts": sorted(scripts),
+            "images": sorted(images), "forms": forms,
+            "title": re.sub(r"\s+", " ", title.group(1)).strip()[:160] if title else ""}
+
+
+def _mutate_url(url, param, value):
+    p = urlparse(url)
+    pairs = [(k, value if k == param else v)
+             for k, v in parse_qsl(p.query, keep_blank_values=True)]
+    return p._replace(query=urlencode(pairs)).geturl()
+
+
+def spider_and_active(final, main, probe, emit):
+    """ZAP-like: spider same-host pages, inventory everything, then active
+    probes (benign, non-destructive) on discovered parameters."""
+    host = urlparse(final).hostname
+    inv = extract_inventory(main["body"], final)
+    all_links = dict(inv["links"])
+    scripts, images, forms = set(inv["scripts"]), set(inv["images"]), list(inv["forms"])
+    pages = [{"url": final, "status": main["status"], "title": inv["title"],
+              "ms": main["ms"], "links_found": len(inv["links"])}]
+    visited = {final}
+    queue = [u for u, t in all_links.items() if t == "internal"
+             and not _SKIP_PATH.search(u)
+             and not urlparse(u).path.lower().endswith(_BINARY_EXT)]
+    emit(62, "Spidering site (ZAP-like)",
+         "Crawling same-host pages, collecting every link/form")
+    while queue and len(pages) < 20:
+        url = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+        r = probe(url, 262144, 6)
+        if not r["status"]:
+            continue
+        sub = extract_inventory(r["body"], r["final_url"])
+        pages.append({"url": r["final_url"], "status": r["status"],
+                      "title": sub["title"], "ms": r["ms"],
+                      "links_found": len(sub["links"])})
+        for u, t in sub["links"].items():
+            if u not in all_links:
+                all_links[u] = t
+                if (t == "internal" and u not in visited
+                        and not _SKIP_PATH.search(u)
+                        and not urlparse(u).path.lower().endswith(_BINARY_EXT)):
+                    queue.append(u)
+        scripts.update(sub["scripts"]); images.update(sub["images"])
+        forms.extend(sub["forms"])
+        emit(62 + int(10 * len(pages) / 20), "Spidering site (ZAP-like)",
+             "%d pages · %d links found" % (len(pages), len(all_links)))
+
+    # Link status inventory (internal only; external listed, not fetched)
+    emit(73, "Checking found links", "Status of internal links")
+    page_status = {p["url"]: p["status"] for p in pages}
+    unchecked = [u for u, t in all_links.items()
+                 if t == "internal" and u not in page_status][:30]
+    if unchecked:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(lambda u: probe(u, 1024, 5), unchecked))
+        for u, r in zip(unchecked, results):
+            page_status[u] = r["status"]
+    link_rows = [{"url": u, "type": t,
+                  "status": page_status.get(u) if t == "internal" else None}
+                 for u, t in sorted(all_links.items())]
+    broken = [x for x in link_rows if x["status"] and x["status"] >= 400]
+    params = sorted({k for u in all_links
+                     for k, _ in parse_qsl(urlparse(u).query)})
+
+    # ---- Active scan on discovered parameters (benign probes only)
+    emit(78, "Active scan (ZAP-like)",
+         "XSS / SQLi-error / SSTI / traversal probes on parameters")
+    param_urls = [u for u, t in all_links.items()
+                  if t == "internal" and urlparse(u).query][:12]
+    if not param_urls:
+        param_urls = [final + ("&" if "?" in final else "?") + "q=test"]
+    active = {"xss": [], "sqli": [], "ssti": [], "traversal": [],
+              "params_tested": 0, "urls_tested": 0}
+    marker = "owaspxss7f3a\"'><svg"
+    for url in param_urls:
+        active["urls_tested"] += 1
+        for param, _ in parse_qsl(urlparse(url).query)[:4]:
+            if active["params_tested"] >= 16:
+                break
+            active["params_tested"] += 1
+            r = probe(_mutate_url(url, param, marker), 131072, 6)
+            if marker in r["body"]:
+                active["xss"].append({"url": url, "param": param})
+            r = probe(_mutate_url(url, param, "1'"), 131072, 6)
+            if _SQL_ERROR.search(r["body"]):
+                active["sqli"].append({"url": url, "param": param,
+                                        "signal": "SQL error text in response"})
+            r = probe(_mutate_url(url, param, "{{7*7}}"), 131072, 6)
+            if "49" in r["body"] and "{{7*7}}" not in r["body"]:
+                # confirm with a second expression to avoid false positives
+                r2 = probe(_mutate_url(url, param, "{{8*8}}"), 131072, 6)
+                if "64" in r2["body"] and "{{8*8}}" not in r2["body"]:
+                    active["ssti"].append({"url": url, "param": param})
+            r = probe(_mutate_url(url, param, "../../robots.txt"), 65536, 6)
+            if re.search(r"(?im)^\s*(User-agent|Sitemap)\s*:", r["body"]):
+                active["traversal"].append({"url": url, "param": param,
+                                             "signal": "robots.txt content via traversal"})
+    # HTTP methods + Host-header reflection
+    opt = fetch_url(final, 4096, 6, method="OPTIONS")
+    trace = fetch_url(final, 4096, 6, method="TRACE")
+    active["allow"] = opt["headers"].get("allow", "")
+    active["trace_status"] = trace["status"]
+    host_probe = fetch_url(final, 65536, 6,
+                           extra_headers={"Host": "evil.example.com"})
+    active["host_reflected"] = "evil.example.com" in (
+        host_probe["body"] + host_probe["headers"].get("location", ""))
+    inventory = {
+        "pages_crawled": pages, "links": link_rows, "broken_links": broken,
+        "external_links": [x["url"] for x in link_rows if x["type"] == "external"],
+        "forms": forms[:50], "scripts": sorted(scripts)[:100],
+        "images": sorted(images)[:100], "parameters": params,
+        "counts": {"pages": len(pages), "links": len(link_rows),
+                   "internal": sum(1 for x in link_rows if x["type"] == "internal"),
+                   "external": sum(1 for x in link_rows if x["type"] == "external"),
+                   "broken": len(broken), "forms": len(forms),
+                   "scripts": len(scripts), "images": len(images),
+                   "parameters": len(params)},
+    }
+    return inventory, active
 
 
 def scan(raw_url, authorized, progress=None):
@@ -332,7 +532,8 @@ def scan(raw_url, authorized, progress=None):
         _res=list(ex.map(lambda x: probe(final_base+x,1024),_paths))
     extra=dict(zip(_paths,_res)); requests+=0
 
-    emit(58,'Analyzing OWASP A01-A10','Scoring evidence')
+    inventory, active = spider_and_active(final, main, probe, emit)
+    emit(88,'Analyzing OWASP A01-A10','Scoring evidence')
     f = []
     add = lambda *a: _add(f, *a)  # noqa: E731
 
@@ -434,11 +635,50 @@ def scan(raw_url, authorized, progress=None):
         "A benign probe string came back unescaped in the HTML." if reflected
         else "Probe string was absent or safely encoded in the response.",
         "Context-encode all user input on output and add a strict Content-Security-Policy.", 8)
-    add("A03", "sqli", "SQL / command injection resistance", "not_verified", "high",
-        "Not tested: this scanner never sends injection payloads. A clean result "
-        "here would be a false claim.",
-        "Use parameterized queries everywhere; verify with a full authorized audit "
-        "(e.g. OWASP ZAP active scan on staging).", 0)
+    add("A03", "sqli", "SQL injection error probe (active scan)",
+        "fail" if active["sqli"] else "pass", "critical",
+        ("SQL error signal at: " + "; ".join(
+            "%s [%s]" % (x["url"], x["param"]) for x in active["sqli"][:5]))
+        if active["sqli"] else
+        "Active probe on %d parameter(s) produced no SQL error signal. "
+        "Blind/time-based SQLi still needs a full audit." % active["params_tested"],
+        "Use parameterized queries everywhere; never build SQL from input.", 8)
+    add("A03", "active-xss", "Reflected XSS active scan on discovered parameters",
+        "fail" if active["xss"] else "pass", "high",
+        ("Unescaped reflection at: " + "; ".join(
+            "%s [%s]" % (x["url"], x["param"]) for x in active["xss"][:5]))
+        if active["xss"] else
+        "No unescaped reflection on %d tested parameter(s)." % active["params_tested"],
+        "Context-encode all output; add a strict CSP.", 8)
+    add("A03", "ssti", "Server-side template injection probe (active scan)",
+        "fail" if active["ssti"] else "pass", "critical",
+        ("Template expression evaluated at: " + "; ".join(
+            "%s [%s]" % (x["url"], x["param"]) for x in active["ssti"][:5]))
+        if active["ssti"] else "No template evaluation signal on tested parameters.",
+        "Never render user input as a template; use sandboxed templates.", 6)
+    add("A01", "traversal", "Path traversal probe (active scan)",
+        "fail" if active["traversal"] else "pass", "high",
+        ("Traversal signal at: " + "; ".join(
+            "%s [%s]" % (x["url"], x["param"]) for x in active["traversal"][:5]))
+        if active["traversal"] else "No traversal signal on tested parameters.",
+        "Allow-list file names; resolve paths inside a fixed base directory.", 6)
+    add("A05", "http-methods", "Dangerous HTTP methods (TRACE) disabled",
+        "fail" if active["trace_status"] == 200 else "pass", "medium",
+        "OPTIONS Allow: %s · TRACE returned HTTP %d" % (
+            active["allow"] or "not advertised", active["trace_status"]),
+        "Disable TRACE and any method the app does not use.", 3)
+    add("A05", "host-header", "Host header not reflected / trusted blindly",
+        "fail" if active["host_reflected"] else "pass", "medium",
+        "A spoofed Host header was reflected in the response."
+        if active["host_reflected"] else "Spoofed Host header was not reflected.",
+        "Allow-list Host values; build absolute URLs from configuration.", 3)
+    add("A04", "broken-links", "No broken internal links found by spider",
+        "warn" if inventory["broken_links"] else "pass", "low",
+        "%d broken internal link(s) of %d checked: %s" % (
+            len(inventory["broken_links"]), inventory["counts"]["internal"],
+            "; ".join("%s (HTTP %s)" % (x["url"], x["status"])
+                      for x in inventory["broken_links"][:5]) or "none"),
+        "Fix or remove broken links; they hurt users, SEO and trust.", 2)
 
     # A04 Insecure Design
     sec_ok = sec_txt["status"] == 200 and "Contact:" in sec_txt["body"]
@@ -606,13 +846,16 @@ def scan(raw_url, authorized, progress=None):
         "score": score, "grade": grade, "verdict": verdict,
         "counts": counts, "failed_by_severity": sev_fail,
         "categories": categories, "findings": f,
+        "inventory": inventory, "active_scan": active,
         "meta": {
             "scanned_at": datetime.now(timezone.utc).isoformat(),
             "elapsed_ms": round((time.time() - started) * 1000),
             "requests": requests, "wordpress": is_wp, "engine": "python",
-            "method": "Safe black-box checks mapped to OWASP Top 10 (2021). No brute "
-                      "force, exploitation or destructive payloads. NOT VERIFIED items "
-                      "are excluded from the score, never counted as safe.",
+            "method": "ZAP-like spider + active scan mapped to OWASP Top 10 (2021): "
+                      "same-host crawl, full link/form/script inventory, benign "
+                      "XSS/SQLi-error/SSTI/traversal probes on discovered parameters. "
+                      "No brute force, exploitation or destructive payloads. "
+                      "NOT VERIFIED items are excluded from the score, never safe.",
             "disclaimer": "A one-click external scan cannot prove a site is secure. "
                           "Authenticated, injection and business-logic testing need a "
                           "full authorized audit.",
@@ -640,6 +883,23 @@ def print_report(r):
         print("%s [%s/%s] %s\n   %s\n   Fix: %s" % (
             STATUS_ICON[x["status"]], x["owasp"], x["severity"], x["title"],
             x["evidence"], x["fix"]))
+    inv = r.get("inventory") or {}
+    if inv:
+        c = inv["counts"]
+        print("\nInventory: %(pages)d pages crawled · %(links)d links "
+              "(%(internal)d internal, %(external)d external, %(broken)d broken) · "
+              "%(forms)d forms · %(scripts)d scripts · %(images)d images · "
+              "%(parameters)d parameters" % c)
+        print("Found links:")
+        for x in inv["links"][:100]:
+            print("  [%s%s] %s" % (x["type"],
+                  " HTTP %s" % x["status"] if x["status"] else "", x["url"]))
+        if inv["forms"]:
+            print("Forms:")
+            for fm in inv["forms"][:20]:
+                print("  %s %s inputs=%s csrf=%s" % (
+                    fm["method"], fm["action"], ",".join(fm["inputs"]),
+                    fm["has_csrf"]))
     print("\n" + r["meta"]["disclaimer"])
 
 
@@ -652,6 +912,27 @@ def html_report(r):
         for x in r["findings"])
     cats = "".join("<li>%s %s — %s</li>" % (STATUS_ICON[c["status"]], e(c["code"]),
                                             e(c["name"])) for c in r["categories"])
+    inv = r.get("inventory") or {}
+    inv_html = ""
+    if inv:
+        link_rows = "".join(
+            "<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+                e(x["type"]), e(str(x["status"] or "—")), e(x["url"]))
+            for x in inv["links"])
+        form_rows = "".join(
+            "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+                e(fm["method"]), e(fm["action"]), e(", ".join(fm["inputs"])),
+                "yes" if fm["has_csrf"] else "no") for fm in inv["forms"])
+        inv_html = ("<h2>Found links inventory (%d)</h2>"
+                    "<table><tr><th>Type</th><th>Status</th><th>URL</th></tr>%s</table>"
+                    "<h2>Forms (%d)</h2><table><tr><th>Method</th><th>Action</th>"
+                    "<th>Inputs</th><th>CSRF</th></tr>%s</table>"
+                    "<p>Pages crawled: %d · Scripts: %d · Images: %d · "
+                    "Parameters: %s</p>" % (
+                        len(inv["links"]), link_rows, len(inv["forms"]), form_rows,
+                        inv["counts"]["pages"], inv["counts"]["scripts"],
+                        inv["counts"]["images"],
+                        e(", ".join(inv["parameters"]) or "none")))
     return """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>OWASP Top 10 report — %s</title>
 <style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem}
@@ -662,11 +943,12 @@ table{border-collapse:collapse;width:100%%}td,th{border:1px solid #ccc;padding:.
 <p class="score">%d/100 <small>Grade %s</small></p><p>%s</p>
 <h2>Categories</h2><ul>%s</ul>
 <h2>Findings</h2><table><tr><th></th><th>OWASP</th><th>Severity</th><th>Check</th><th>Fix</th></tr>%s</table>
+%s
 <p><small>%s %s</small></p>
 <p><small>OWASP Top 10 Scanner (Python) by Mehedi Hasan (MehediRocks)</small></p>
 </body></html>""" % (e(r["final_url"]), e(r["final_url"]), e(r["meta"]["scanned_at"]),
                       r["score"], e(r["grade"]), e(r["verdict"]), cats, rows,
-                      e(r["meta"]["method"]), e(r["meta"]["disclaimer"]))
+                      inv_html, e(r["meta"]["method"]), e(r["meta"]["disclaimer"]))
 
 
 # ---------------------------------------------------------------- web UI
@@ -696,7 +978,14 @@ button{background:linear-gradient(135deg,#06b6d4,#8b5cf6);color:#fff;border:0;pa
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-top:18px}.cat{padding:16px;border-radius:16px;background:#0d1930;border:1px solid #243b5c}
 .score{font-size:72px;font-weight:900}.hidden{display:none}.finding{padding:14px;border-left:5px solid #64748b;background:#0d1930;border-radius:12px;margin:10px 0}
 .fail{border-color:#ef4444}.warn{border-color:#f59e0b}.pass{border-color:#22c55e}.not_verified{border-color:#94a3b8}small{color:#9fb3cc}
-</style></head><body><div class="wrap"><div class="hero"><h1>🛡️ OWASP Top 10 Scanner <span style="color:#22d3ee">Pro</span></h1>
+.lock{position:fixed;inset:0;background:rgba(3,7,17,.92);display:flex;align-items:center;justify-content:center;z-index:50}
+.lockbox{background:#0d1930;border:1px solid #355070;border-radius:22px;padding:34px;max-width:420px;width:92%;text-align:center}
+</style></head><body>
+<div id=lock class=lock><div class=lockbox><h2>🔐 Secret code required</h2>
+<p><small>This scanner is private. Enter the secret code to open it.</small></p>
+<input id=code type=password placeholder="Secret code" style="width:100%;padding:15px;border-radius:14px;border:1px solid #355070;background:#0b1526;color:#fff;font-size:17px;text-align:center">
+<p id=lockerr style="color:#f87171"></p><button onclick="unlock()" style="width:100%">Unlock scanner</button></div></div>
+<div class="wrap"><div class="hero"><h1>🛡️ OWASP Top 10 Scanner <span style="color:#22d3ee">Pro</span></h1>
 <p>Real-time progress · A01–A10 · exposure sweep · headers · cookies · CSRF · CORS · fingerprint · honest NOT VERIFIED</p></div>
 <div class="card"><input id=url type=url placeholder="https://jonobarta.com"><label style="display:block;margin:16px 0"><input id=auth type=checkbox> I own this site or have permission to scan it.</label>
 <button id=btn onclick="start()">▶ Start live scan</button>
@@ -705,6 +994,9 @@ button{background:linear-gradient(135deg,#06b6d4,#8b5cf6);color:#fff;border:0;pa
 <div id=result></div><p><small>Authorized use only. Safe black-box checks, no exploitation. By Mehedi Hasan (MehediRocks)</small></p></div>
 <script>
 let seen=0;
+async function unlock(){let r=await fetch('/api/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code.value})});
+if(r.ok){lock.style.display='none'}else{lockerr.textContent='Wrong code. Try again.'}}
+code.addEventListener('keydown',e=>{if(e.key==='Enter')unlock()});
 async function start(){if(!auth.checked)return alert('Tick authorization');btn.disabled=true;prog.classList.remove('hidden');log.textContent='';seen=0;
 let r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:url.value,authorized:true})});
 let j=await r.json(); if(!j.id){log.textContent=JSON.stringify(j);btn.disabled=false;return}
@@ -717,7 +1009,12 @@ function render(r){result.innerHTML=`<div class=card style="margin-top:20px"><di
 <p>Pass ${r.counts.pass} · Warn ${r.counts.warn} · Fail ${r.counts.fail} · Not verified ${r.counts.not_verified} · ${r.meta.requests} requests · ${r.meta.elapsed_ms}ms</p>
 <button onclick="dl()">⬇ Download JSON</button> <button onclick="window.print()">🖨 Print / PDF</button>
 <div class=grid>${r.categories.map(c=>`<div class=cat><b>${c.code}</b><br>${esc(c.name)}<br><small>${c.status} · ${c.checks} checks</small></div>`).join('')}</div>
-<h2>Findings</h2>${r.findings.map(f=>`<div class="finding ${f.status}"><b>${f.owasp} · ${esc(f.title)}</b> <small>${f.status}/${f.severity}</small><br>${esc(f.evidence)}<br><small>Fix: ${esc(f.fix)}</small></div>`).join('')}</div>`;
+<h2>Findings</h2>${r.findings.map(f=>`<div class="finding ${f.status}"><b>${f.owasp} · ${esc(f.title)}</b> <small>${f.status}/${f.severity}</small><br>${esc(f.evidence)}<br><small>Fix: ${esc(f.fix)}</small></div>`).join('')}
+${r.inventory?`<h2>🔗 Found links inventory (${r.inventory.counts.links})</h2>
+<p><small>${r.inventory.counts.pages} pages crawled · ${r.inventory.counts.internal} internal · ${r.inventory.counts.external} external · ${r.inventory.counts.broken} broken · ${r.inventory.counts.forms} forms · ${r.inventory.counts.scripts} scripts · ${r.inventory.counts.images} images · parameters: ${esc(r.inventory.parameters.join(', ')||'none')}</small></p>
+<div class=log style="height:280px;color:#cbd5e1">${r.inventory.links.map(x=>`[${x.type}${x.status?' HTTP '+x.status:''}] ${esc(x.url)}`).join('\n')}</div>
+<h3>Forms (${r.inventory.forms.length})</h3><div class=log style="height:140px;color:#cbd5e1">${r.inventory.forms.map(f=>`${f.method} ${esc(f.action)} inputs=${esc(f.inputs.join(','))} csrf=${f.has_csrf}`).join('\n')||'none'}</div>
+<h3>Pages crawled</h3><div class=log style="height:140px;color:#cbd5e1">${r.inventory.pages_crawled.map(p=>`[HTTP ${p.status}] ${esc(p.url)} — ${esc(p.title)}`).join('\n')}</div>`:''}</div>`;
 window._r=r}
 function dl(){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(window._r,null,2)],{type:'application/json'}));a.download='owasp-report.json';a.click()}
 </script></body></html>"""
@@ -726,6 +1023,7 @@ function dl(){let a=document.createElement('a');a.href=URL.createObjectURL(new B
 
 _jobs={}
 _jobs_lock=threading.Lock()
+_sessions=set()  # unlocked browser session tokens (memory only)
 
 def _run_job(jid,url,auth):
     job=_jobs[jid]
@@ -738,11 +1036,18 @@ def _run_job(jid,url,auth):
         job["status"]="error"; job["error"]=str(e)
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+    def _unlocked(self):
+        cookie = self.headers.get("Cookie") or ""
+        m = re.search(r"owasp_gate=([0-9a-f]+)", cookie)
+        return bool(m and m.group(1) in _sessions)
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8", extra=None):
         data = body.encode("utf-8", "replace") if isinstance(body, str) else body
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
@@ -763,6 +1068,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if self.path.startswith("/api/jobs/") and not self._unlocked():
+                return self._send(401, json.dumps({"error": "Secret code required."}),
+                                  "application/json")
             if self.path.startswith("/api/jobs/"):
                 job=_jobs.get(self.path.rsplit("/",1)[-1])
                 return self._send(200 if job else 404, json.dumps(job or {"error":"not found"}), "application/json")
@@ -776,6 +1084,23 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         body = self.rfile.read(max(0, min(length, 65536))).decode("utf-8", "ignore")
+        if self.path == "/api/unlock":
+            try:
+                code = json.loads(body or "{}").get("code", "")
+            except ValueError:
+                code = ""
+            if verify_secret_code(code):
+                token = secrets.token_hex(24)
+                _sessions.add(token)
+                return self._send(200, json.dumps({"ok": True}), "application/json",
+                                  {"Set-Cookie": "owasp_gate=%s; HttpOnly; "
+                                   "SameSite=Strict; Path=/" % token})
+            time.sleep(1)  # slow down guessing
+            return self._send(401, json.dumps({"error": "Wrong secret code."}),
+                              "application/json")
+        if not self._unlocked():
+            return self._send(401, json.dumps({"error": "Secret code required."}),
+                              "application/json")
         if rate_limited(self.client_address[0]):
             return self._send(429, json.dumps({"error": "Rate limit reached. "
                               "Please wait a few minutes."}), "application/json")
@@ -817,6 +1142,8 @@ def main(argv=None):
                     help="confirm you own the site or have permission to scan it (required)")
     ap.add_argument("--json", metavar="FILE", help="also write the JSON report to FILE")
     ap.add_argument("--html", metavar="FILE", help="also write the HTML report to FILE")
+    ap.add_argument("--code", default=os.environ.get("OWASP_SCANNER_CODE", ""),
+                    help="secret code (or set OWASP_SCANNER_CODE)")
     ap.add_argument("--serve", action="store_true", help="run the one-click web UI")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
@@ -834,6 +1161,10 @@ def main(argv=None):
     if not args.url:
         ap.print_help()
         return 2
+    if not verify_secret_code(args.code):
+        print("Error: secret code required. Use --code <code> or set "
+              "OWASP_SCANNER_CODE.", file=sys.stderr)
+        return 1
     try:
         result = scan(args.url, args.authorized)
     except ScanError as e:
